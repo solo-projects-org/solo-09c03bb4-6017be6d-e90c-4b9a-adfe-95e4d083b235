@@ -2,6 +2,7 @@
 
 - POST /api/cohorts/{cohort_id}/flows        录入两份去向 CSV（整批替换）
 - POST /api/cohorts/{cohort_id}/supplements  成批补录/更正首末专业对核定人数
+- POST /api/cohorts/{cohort_id}/audit        按届核账（三学期名册+换号对照，仅本次有效不入库）
 - GET  /api/cohorts/{cohort_id}              查看当前已生效数据
 - GET  /api/cohorts/{cohort_id}/table        任一满足全部生效汇总的三学期去向表
 - GET  /api/cohorts/{cohort_id}/bounds       指定首末专业对的人数上下界（各附见证表）
@@ -16,7 +17,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
-from . import db, solver
+from . import audit, db, solver
+from .auditio import RosterCsvError, parse_mapping_csv, parse_roster_csv
+from .audit import AuditError
 from .csvio import CsvError, parse_flows_csv
 from .domain import (DataError, Model, build_model, named_entries,
                      named_margins)
@@ -134,6 +137,17 @@ def _read_csv(upload: UploadFile, label: str) -> dict:
         _err(422, f"{label} 解析失败: {e}")
 
 
+def _read_text(upload: UploadFile, label: str) -> tuple[str, str]:
+    """读取上传文本，返回 (原始文件名, 文本)。空文件名退回用 label 代替。"""
+    raw = upload.file.read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        _err(422, f"{label} 不是有效的 UTF-8 文本")
+    fname = upload.filename or label
+    return fname, text
+
+
 # ---------- 接口 ----------
 
 @app.get("/api/health")
@@ -206,6 +220,79 @@ def upload_supplements(cohort_id: str, batch: SupplementBatch):
     return {"cohort_id": cohort_id, "batch_id": batch_id,
             "accepted": len(items),
             "effective_supplements": len(merged)}
+
+
+@app.post("/api/cohorts/{cohort_id}/audit", status_code=200)
+def audit_cohort(
+    cohort_id: str,
+    roster_s1: UploadFile = File(description="第一学期在籍名册 CSV：student_id,major"),
+    roster_s2: UploadFile = File(description="第二学期在籍名册 CSV：student_id,major"),
+    roster_s3: UploadFile = File(description="第三学期在籍名册 CSV：student_id,major"),
+    mapping_1_2: UploadFile = File(description="第一↔第二学期换号对照 CSV：old_id,new_id"),
+    mapping_2_3: UploadFile = File(description="第二↔第三学期换号对照 CSV：old_id,new_id"),
+):
+    """按届核账：用三学期在籍名册与换号对照接续出全程学生，核对两份去向表
+    与已核定首末人数，并对前后两段分别排查中途离校/晚入学误纳。
+
+    - 学号按学期区分；每段先按换号对照接续，仅两端都未被换号占用的同号才接续。
+    - 同册重号、换号端点缺失、一号多配等：整份核账退回，问题附文件名与行号。
+    - 上传材料仅用于本次核账，不入库；整份核账基于同一次已生效数据快照，
+      求解/核账期间补报仍可入库。
+    """
+    # ---- 读取并解析全部上传材料（材料不入库） ----
+    uploads = [
+        (roster_s1, "第一学期名册", "roster"),
+        (roster_s2, "第二学期名册", "roster"),
+        (roster_s3, "第三学期名册", "roster"),
+        (mapping_1_2, "一二学期换号对照", "mapping"),
+        (mapping_2_3, "二三学期换号对照", "mapping"),
+    ]
+    texts: list[tuple[str, str, str]] = []
+    for upload, label, kind in uploads:
+        fname, text = _read_text(upload, label)
+        texts.append((label, fname, text))
+    try:
+        rosters = {
+            sem: parse_roster_csv(texts[i][2], texts[i][1])
+            for i, sem in ((0, 1), (1, 2), (2, 3))
+        }
+        roster_files = {sem: texts[i][1] for i, sem in ((0, 1), (1, 2), (2, 3))}
+        mappings = {
+            seg: parse_mapping_csv(texts[i][2], texts[i][1])
+            for i, seg in ((3, "s1_s2"), (4, "s2_s3"))
+        }
+        mapping_files = {"s1_s2": texts[3][1], "s2_s3": texts[4][1]}
+    except RosterCsvError as e:
+        _err(422, "核账材料解析失败，整份核账退回", [str(e)])
+
+    # ---- 同一次快照取已生效数据，之后核账在内存进行，不阻塞补报 ----
+    snap = db.snapshot(cohort_id)
+    if snap is None or not snap["flows"]["s1_s2"]:
+        _err(404, f"届别 {cohort_id} 尚未录入两份去向 CSV，无法核账")
+
+    try:
+        report = audit.reconcile(
+            rosters, roster_files, mappings, mapping_files,
+            snap["flows"]["s1_s2"], snap["flows"]["s2_s3"],
+            snap["supplements"])
+    except AuditError as e:
+        _err(422, "核账材料未通过整批校验，本次核账退回，库中数据不变",
+             e.problems)
+
+    return {
+        "cohort_id": cohort_id,
+        "snapshot": {
+            "total_students": sum(snap["flows"]["s1_s2"].values()),
+            "n_supplements": len(snap["supplements"]),
+        },
+        "roster_rows": {f"s{sem}": len(rows)
+                        for sem, rows in sorted(rosters.items())},
+        "upload_files": {
+            "rosters": roster_files,
+            "mappings": mapping_files,
+        },
+        **report,
+    }
 
 
 @app.get("/api/cohorts/{cohort_id}")
